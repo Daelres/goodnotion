@@ -2,6 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use goodnotion_core::{EnginePageResult, EngineReport, F0Report, PageMeta, cer, engine_slug};
 use goodnotion_ocr::{Engine, OcrError, build_engine};
 use goodnotion_pdf::{PageRenderer, PlatformPageRenderer};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -77,6 +78,14 @@ enum CliError {
     InvalidInputDir(PathBuf),
     #[error("no PDF files found in {0}")]
     NoPdfsFound(PathBuf),
+    #[error("engines '{first}' and '{second}' both map to output directory '{slug}'")]
+    CollidingEngineSlug {
+        first: String,
+        second: String,
+        slug: String,
+    },
+    #[error("engine '{engine_id}' maps to reserved output directory 'pages'")]
+    ReservedEngineSlug { engine_id: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("PDF error: {0}")]
@@ -169,10 +178,38 @@ fn page_filename(page_num: usize, ext: &str) -> String {
     format!("page-{page_num:02}.{ext}")
 }
 
+fn validate_engine_slugs(engine_ids: &[String]) -> Result<(), CliError> {
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(engine_ids.len());
+    for engine_id in engine_ids {
+        let slug = engine_slug(engine_id);
+        let key = slug.to_ascii_lowercase();
+        if key == "pages" {
+            return Err(CliError::ReservedEngineSlug {
+                engine_id: engine_id.clone(),
+            });
+        }
+        if let Some(first) = seen.insert(key, engine_id.as_str()) {
+            return Err(CliError::CollidingEngineSlug {
+                first: first.to_string(),
+                second: engine_id.clone(),
+                slug,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn f0_run(input: &Path, output: &Path, engines: &[String], dpi: u32) -> Result<(), CliError> {
     if is_inside_git_worktree(output)? {
         return Err(CliError::OutputInsideGit(output.to_path_buf()));
     }
+
+    let engine_ids: Vec<String> = if engines.is_empty() {
+        DEFAULT_ENGINES.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        engines.to_vec()
+    };
+    validate_engine_slugs(&engine_ids)?;
 
     let pdfs = collect_sorted_pdfs(input)?;
     let pages_dir = output.join("pages");
@@ -207,12 +244,6 @@ fn f0_run(input: &Path, output: &Path, engines: &[String], dpi: u32) -> Result<(
             rendered_pages.push((global_page, page.png_bytes));
         }
     }
-
-    let engine_ids: Vec<String> = if engines.is_empty() {
-        DEFAULT_ENGINES.iter().map(|s| (*s).to_string()).collect()
-    } else {
-        engines.to_vec()
-    };
 
     let mut engine_reports = Vec::with_capacity(engine_ids.len());
     for engine_id in engine_ids {
@@ -513,6 +544,93 @@ mod tests {
         assert!(!stale_file.exists(), "stale .txt file should be removed");
         assert_eq!(report.pages.len(), 1);
         assert!(report.pages[0].error.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f0_run_rejects_colliding_distinct_engine_slugs_without_creating_output() {
+        let base = std::env::temp_dir().join(format!(
+            "goodnotion-slug-collision-distinct-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let input = base.join("in");
+        let output = base.join("out");
+        fs::create_dir_all(&input).expect("create input");
+
+        let engines = vec!["ollama:a/b:c".to_string(), "ollama:a-b:c".to_string()];
+        let err = f0_run(&input, &output, &engines, 200).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, CliError::CollidingEngineSlug { .. }));
+        assert!(msg.contains("ollama:a/b:c"), "missing first id: {msg}");
+        assert!(msg.contains("ollama:a-b:c"), "missing second id: {msg}");
+        assert!(!output.exists(), "output directory must not be created");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f0_run_rejects_case_only_slug_collision_without_creating_output() {
+        let base = std::env::temp_dir().join(format!(
+            "goodnotion-slug-collision-case-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let input = base.join("in");
+        let output = base.join("out");
+        fs::create_dir_all(&input).expect("create input");
+
+        let engines = vec!["Vision".to_string(), "vision".to_string()];
+        let err = f0_run(&input, &output, &engines, 200).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, CliError::CollidingEngineSlug { .. }));
+        assert!(msg.contains("Vision"), "missing first id: {msg}");
+        assert!(msg.contains("vision"), "missing second id: {msg}");
+        assert!(!output.exists(), "output directory must not be created");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f0_run_rejects_repeated_engine_id_without_creating_output() {
+        let base = std::env::temp_dir().join(format!(
+            "goodnotion-slug-collision-repeat-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let input = base.join("in");
+        let output = base.join("out");
+        fs::create_dir_all(&input).expect("create input");
+
+        let engines = vec!["vision".to_string(), "vision".to_string()];
+        let err = f0_run(&input, &output, &engines, 200).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, CliError::CollidingEngineSlug { .. }));
+        assert!(msg.contains("vision"), "missing engine id: {msg}");
+        assert!(!output.exists(), "output directory must not be created");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f0_run_rejects_reserved_pages_slug_case_insensitively() {
+        let base = std::env::temp_dir().join(format!(
+            "goodnotion-slug-reserved-pages-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let input = base.join("in");
+        let output = base.join("out");
+        fs::create_dir_all(&input).expect("create input");
+
+        for engine in ["pages", "Pages"] {
+            let err = f0_run(&input, &output, &[engine.to_string()], 200).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, CliError::ReservedEngineSlug { .. }));
+            assert!(msg.contains(engine), "missing engine id: {msg}");
+            assert!(!output.exists(), "output directory must not be created");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
