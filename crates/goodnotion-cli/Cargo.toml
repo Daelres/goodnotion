@@ -1,0 +1,17 @@
+[package]
+name = "goodnotion-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "goodnotion"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+goodnotion-core = { path = "../goodnotion-core" }
+goodnotion-ocr = { path = "../goodnotion-ocr" }
+goodnotion-pdf = { path = "../goodnotion-pdf" }
+serde_json.workspace = true
+thiserror.workspace = true
