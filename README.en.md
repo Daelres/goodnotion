@@ -18,7 +18,7 @@ Only phase **F0** (local OCR quality benchmark on handwritten pages) is implemen
 
 ## Running F0
 
-1. Render PDFs and run OCR engines (default: `vision`, `ollama:qwen3-vl:8b`, `ollama:deepseek-ocr`):
+1. Render PDFs and run OCR engines (default: `vision`, `ollama:qwen3-vl:8b-instruct`, `ollama:deepseek-ocr`):
 
 ```bash
 cargo run -- f0 run --input ~/goodnotion-f0/paginas --output ~/goodnotion-f0/salida

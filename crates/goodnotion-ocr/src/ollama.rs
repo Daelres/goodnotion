@@ -45,6 +45,7 @@ struct GenerateOptions {
 #[derive(Deserialize)]
 struct GenerateResponse {
     response: Option<String>,
+    done_reason: Option<String>,
     error: Option<String>,
 }
 
@@ -163,6 +164,14 @@ impl Engine for OllamaEngine {
             OcrError::InvalidResponse("missing 'response' field in Ollama JSON".to_string())
         })?;
 
+        let done_reason = parsed.done_reason.as_deref().unwrap_or("unknown");
+        if done_reason == "length" || text.trim().is_empty() {
+            return Err(OcrError::EmptyOrTruncatedOutput {
+                model: self.model.clone(),
+                done_reason: done_reason.to_string(),
+            });
+        }
+
         Ok(Recognition {
             text,
             confidence: None,
@@ -279,5 +288,45 @@ mod tests {
         let engine = OllamaEngine::with_endpoint("qwen3-vl:8b", url).expect("engine");
         let err = engine.recognize(b"PNG").unwrap_err();
         assert!(matches!(err, OcrError::ModelNotPulled { .. }));
+    }
+
+    #[test]
+    fn done_reason_length_returns_empty_or_truncated_error() {
+        let (url, _handle) = spawn_fake_server(
+            "HTTP/1.1 200 OK",
+            r#"{"response":"partial output","thinking":"secret thought","done_reason":"length"}"#
+                .to_string(),
+        );
+        let engine = OllamaEngine::with_endpoint("qwen3-vl:8b", url).expect("engine");
+        let err = engine.recognize(b"PNG").unwrap_err();
+        assert!(matches!(
+            err,
+            OcrError::EmptyOrTruncatedOutput {
+                ref model,
+                ref done_reason,
+            } if model == "qwen3-vl:8b" && done_reason == "length"
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("qwen3-vl:8b"));
+        assert!(msg.contains("length"));
+        assert!(!msg.contains("partial output"));
+        assert!(!msg.contains("secret thought"));
+    }
+
+    #[test]
+    fn whitespace_response_returns_empty_or_truncated_error() {
+        let (url, _handle) = spawn_fake_server(
+            "HTTP/1.1 200 OK",
+            r#"{"response":"   \n\t ","done_reason":"stop"}"#.to_string(),
+        );
+        let engine = OllamaEngine::with_endpoint("qwen3-vl:8b-instruct", url).expect("engine");
+        let err = engine.recognize(b"PNG").unwrap_err();
+        assert!(matches!(
+            err,
+            OcrError::EmptyOrTruncatedOutput {
+                ref model,
+                ref done_reason,
+            } if model == "qwen3-vl:8b-instruct" && done_reason == "stop"
+        ));
     }
 }

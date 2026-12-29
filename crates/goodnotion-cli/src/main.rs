@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use goodnotion_core::{EnginePageResult, EngineReport, F0Report, PageMeta, cer, engine_slug};
-use goodnotion_ocr::build_engine;
+use goodnotion_ocr::{Engine, OcrError, build_engine};
 use goodnotion_pdf::{PageRenderer, PlatformPageRenderer};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 use thiserror::Error;
 
-const DEFAULT_ENGINES: &[&str] = &["vision", "ollama:qwen3-vl:8b", "ollama:deepseek-ocr"];
+const DEFAULT_ENGINES: &[&str] = &[
+    "vision",
+    "ollama:qwen3-vl:8b-instruct",
+    "ollama:deepseek-ocr",
+];
 
 #[derive(Parser)]
 #[command(
@@ -212,66 +216,13 @@ fn f0_run(input: &Path, output: &Path, engines: &[String], dpi: u32) -> Result<(
 
     let mut engine_reports = Vec::with_capacity(engine_ids.len());
     for engine_id in engine_ids {
-        let slug = engine_slug(&engine_id);
-        let engine_dir = output.join(&slug);
-        fs::create_dir_all(&engine_dir)?;
-
-        let mut page_results = Vec::with_capacity(rendered_pages.len());
-        match build_engine(&engine_id) {
-            Ok(engine) => {
-                for (page_num, png_bytes) in &rendered_pages {
-                    let start = Instant::now();
-                    match engine.recognize(png_bytes) {
-                        Ok(rec) => {
-                            let seconds = start.elapsed().as_secs_f64();
-                            let characters = rec.text.chars().count();
-                            let txt_name = page_filename(*page_num, "txt");
-                            fs::write(engine_dir.join(txt_name), rec.text.as_bytes())?;
-                            page_results.push(EnginePageResult {
-                                page: *page_num,
-                                seconds,
-                                characters,
-                                confidence: rec.confidence,
-                                cer: None,
-                                error: None,
-                            });
-                        }
-                        Err(err) => {
-                            let seconds = start.elapsed().as_secs_f64();
-                            page_results.push(EnginePageResult {
-                                page: *page_num,
-                                seconds,
-                                characters: 0,
-                                confidence: None,
-                                cer: None,
-                                error: Some(err.to_string()),
-                            });
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                for (page_num, _) in &rendered_pages {
-                    page_results.push(EnginePageResult {
-                        page: *page_num,
-                        seconds: 0.0,
-                        characters: 0,
-                        confidence: None,
-                        cer: None,
-                        error: Some(err_msg.clone()),
-                    });
-                }
-            }
-        }
-
-        engine_reports.push(EngineReport {
-            id: engine_id,
-            slug,
-            mean_cer: None,
-            missing_references: Vec::new(),
-            pages: page_results,
-        });
+        let report = evaluate_engine_pages(
+            &engine_id,
+            build_engine(&engine_id),
+            &rendered_pages,
+            output,
+        )?;
+        engine_reports.push(report);
     }
 
     let report = F0Report {
@@ -346,6 +297,85 @@ fn write_report(output: &Path, report: &F0Report) -> Result<(), CliError> {
     fs::write(output.join("report.json"), json)?;
     fs::write(output.join("report.md"), report.to_markdown())?;
     Ok(())
+}
+
+fn remove_stale_txt(engine_dir: &Path, page_num: usize) -> Result<(), CliError> {
+    let txt_path = engine_dir.join(page_filename(page_num, "txt"));
+    match fs::remove_file(txt_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn evaluate_engine_pages(
+    engine_id: &str,
+    engine_result: Result<Box<dyn Engine>, OcrError>,
+    rendered_pages: &[(usize, Vec<u8>)],
+    output: &Path,
+) -> Result<EngineReport, CliError> {
+    let slug = engine_slug(engine_id);
+    let engine_dir = output.join(&slug);
+    fs::create_dir_all(&engine_dir)?;
+
+    let mut page_results = Vec::with_capacity(rendered_pages.len());
+    match engine_result {
+        Ok(engine) => {
+            for (page_num, png_bytes) in rendered_pages {
+                let start = Instant::now();
+                match engine.recognize(png_bytes) {
+                    Ok(rec) => {
+                        let seconds = start.elapsed().as_secs_f64();
+                        let characters = rec.text.chars().count();
+                        let txt_name = page_filename(*page_num, "txt");
+                        fs::write(engine_dir.join(txt_name), rec.text.as_bytes())?;
+                        page_results.push(EnginePageResult {
+                            page: *page_num,
+                            seconds,
+                            characters,
+                            confidence: rec.confidence,
+                            cer: None,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        remove_stale_txt(&engine_dir, *page_num)?;
+                        let seconds = start.elapsed().as_secs_f64();
+                        page_results.push(EnginePageResult {
+                            page: *page_num,
+                            seconds,
+                            characters: 0,
+                            confidence: None,
+                            cer: None,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            for (page_num, _) in rendered_pages {
+                remove_stale_txt(&engine_dir, *page_num)?;
+                page_results.push(EnginePageResult {
+                    page: *page_num,
+                    seconds: 0.0,
+                    characters: 0,
+                    confidence: None,
+                    cer: None,
+                    error: Some(err_msg.clone()),
+                });
+            }
+        }
+    }
+
+    Ok(EngineReport {
+        id: engine_id.to_string(),
+        slug,
+        mean_cer: None,
+        missing_references: Vec::new(),
+        pages: page_results,
+    })
 }
 
 #[cfg(test)]
@@ -440,6 +470,49 @@ mod tests {
         );
         assert!(!report_json.contains(marker));
         assert!(!report_md.contains(marker));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn engine_error_removes_stale_txt_file() {
+        struct FailingEngine;
+        impl goodnotion_ocr::Engine for FailingEngine {
+            fn id(&self) -> String {
+                "ollama:qwen3-vl:8b-instruct".to_string()
+            }
+            fn recognize(
+                &self,
+                _png: &[u8],
+            ) -> Result<goodnotion_ocr::Recognition, goodnotion_ocr::OcrError> {
+                Err(goodnotion_ocr::OcrError::EmptyOrTruncatedOutput {
+                    model: "qwen3-vl:8b-instruct".to_string(),
+                    done_reason: "length".to_string(),
+                })
+            }
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("goodnotion-stale-txt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let engine_dir = base.join("ollama-qwen3-vl-8b-instruct");
+        fs::create_dir_all(&engine_dir).expect("create engine dir");
+
+        let stale_file = engine_dir.join("page-01.txt");
+        fs::write(&stale_file, "stale text from previous run").expect("write stale");
+        assert!(stale_file.is_file());
+
+        let report = super::evaluate_engine_pages(
+            "ollama:qwen3-vl:8b-instruct",
+            Ok(Box::new(FailingEngine)),
+            &[(1, b"PNG".to_vec())],
+            &base,
+        )
+        .expect("evaluate");
+
+        assert!(!stale_file.exists(), "stale .txt file should be removed");
+        assert_eq!(report.pages.len(), 1);
+        assert!(report.pages[0].error.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

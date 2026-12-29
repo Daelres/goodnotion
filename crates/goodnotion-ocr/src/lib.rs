@@ -28,6 +28,10 @@ pub enum OcrError {
     OllamaHttp { status: u16, message: String },
     #[error("Ollama response could not be parsed: {0}")]
     InvalidResponse(String),
+    #[error(
+        "Ollama model '{model}' returned empty or truncated output (done_reason: {done_reason})"
+    )]
+    EmptyOrTruncatedOutput { model: String, done_reason: String },
     #[error("Apple Vision OCR is only supported on macOS")]
     UnsupportedPlatform,
     #[error("Vision OCR failed: {0}")]
